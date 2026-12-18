@@ -1,0 +1,73 @@
+# SideStore（本家 SideStore/SideStore）を、指定したコミットから組み立てる専用ワークフロー。
+# 本家の .github/workflows/pr.yml の写し。違いは:
+#   1. pull_request ではなく手動（workflow_dispatch）で回し、組み立てるコミットを sha で指定する
+#      （例: PR #1809 の head。fork は本家と同じネットワークなので、PR のコミットも取り出せる）
+#   2. Mac の実行環境の名前（runs-on）を入力で変えられる（本家は xcode-27）
+#   3. できた .ipa を artifact に加えて、下書きリリース（ss-draft-<番号>）にも置く
+#   4. 本家のキャッシュ・dSYMs・ログの暗号化はしない（このための secret が fork に無い）
+# fork の既定ブランチに置く。本家のワークフローは止めておく（Sync fork でぶつからないよう別ファイル）。
+name: Build SideStore from commit
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit to build (e.g. PR #1809 head)"
+        required: true
+        type: string
+      label:
+        description: "Version label suffix (e.g. pr.1809)"
+        default: "custom"
+        type: string
+      runner:
+        description: "runs-on label for the macOS runner"
+        default: "xcode-27"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build SideStore
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - run: brew install ldid xcbeautify
+
+      - name: Setup Env
+        run: |
+          MARKETING_VERSION=$(python3 scripts/ci/workflow.py get-marketing-version)
+          SHORT_COMMIT=$(git rev-parse --short HEAD)
+          NORMALIZED_VERSION="${MARKETING_VERSION}-${{ inputs.label }}+${SHORT_COMMIT}"
+          python3 scripts/ci/workflow.py set-marketing-version "$NORMALIZED_VERSION"
+          echo "MARKETING_VERSION=$NORMALIZED_VERSION" | tee -a $GITHUB_ENV
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: "27.2"
+
+      - name: Build
+        run: |
+          python3 scripts/ci/workflow.py build
+          mv SideStore.ipa "SideStore-${{ env.MARKETING_VERSION }}.ipa"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SideStore-${{ env.MARKETING_VERSION }}.ipa
+          path: SideStore-${{ env.MARKETING_VERSION }}.ipa
+
+      - name: Upload to GitHub Releases (draft)
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ss-draft-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: SideStore ${{ env.MARKETING_VERSION }} (draft ${{ github.run_number }})
+          files: SideStore-${{ env.MARKETING_VERSION }}.ipa
+          draft: true
